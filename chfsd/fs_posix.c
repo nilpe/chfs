@@ -1,9 +1,12 @@
+#define _GNU_SOURCE
+
 #include "config.h"
 
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -268,6 +271,26 @@ set_cache_flag(const char *path)
 	return (set_metadata(path, 0, CHFS_FS_CACHE));
 }
 
+/* Check if O_DIRECT is required for GPU operations via environment variable */
+static int gpu_require_odirect = -1;  /* -1 = uninitialized, 0 = no, 1 = yes */
+
+static void
+check_gpu_require_odirect(void)
+{
+	const char *env;
+
+	if (gpu_require_odirect >= 0)
+		return;
+
+	env = getenv("CHFS_GPU_REQUIRE_ODIRECT");
+	if (env && atoi(env) > 0) {
+		gpu_require_odirect = 1;
+		log_info("GPU I/O: O_DIRECT mode enabled (CHFS_GPU_REQUIRE_ODIRECT=1)");
+	} else {
+		gpu_require_odirect = 0;
+	}
+}
+
 static int
 fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	int16_t *cache_flags, int *set_metadata_p)
@@ -287,6 +310,69 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	}
 	if (fd == -1)
 		return (-errno);
+	if (flags & O_CREAT) {
+		if ((mode & S_IWUSR) == 0)
+			chmod(path, mode | S_IWUSR);
+		r = set_metadata(path, *chunk_size, *cache_flags);
+		if (r < 0)
+			close(fd);
+		else if (set_metadata_p)
+			*set_metadata_p = 1;
+		if ((mode & S_IWUSR) == 0)
+			chmod(path, mode);
+	}
+	return (r < 0 ? r : fd);
+}
+
+/*
+ * Open file for GPU operations with optional O_DIRECT flag
+ * This variant is used by GPU read/write paths to support O_DIRECT mode
+ * for optimal cuFile/GDS performance
+ */
+static int
+fs_open_for_gpu(const char *path, int flags, mode_t mode, size_t *chunk_size,
+	int16_t *cache_flags, int *set_metadata_p, int *odirect_used)
+{
+	int fd, r = 0;
+	int try_odirect = 0;
+
+	check_gpu_require_odirect();
+
+	if ((flags & O_ACCMODE) == O_RDONLY) {
+		r = get_metadata(path, chunk_size, cache_flags);
+		if (r < 0)
+			return (r);
+	}
+
+	/* Try O_DIRECT if requested */
+	if (gpu_require_odirect) {
+		try_odirect = 1;
+		flags |= O_DIRECT;
+	}
+
+retry_without_odirect:
+	fd = open(path, flags, mode);
+	if (fd == -1 && ((flags & O_ACCMODE) != O_RDONLY)) {
+		fs_mkdir_parent(path, set_cache_flag);
+		flags |= O_CREAT;
+		fd = open(path, flags, mode);
+	}
+
+	/* If O_DIRECT failed, retry without it */
+	if (fd == -1 && try_odirect && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+		log_warning("O_DIRECT not supported on this filesystem, "
+			"falling back to buffered I/O (page cache may be polluted)");
+		flags &= ~O_DIRECT;
+		try_odirect = 0;
+		goto retry_without_odirect;
+	}
+
+	if (fd == -1)
+		return (-errno);
+
+	if (odirect_used)
+		*odirect_used = (flags & O_DIRECT) ? 1 : 0;
+
 	if (flags & O_CREAT) {
 		if ((mode & S_IWUSR) == 0)
 			chmod(path, mode | S_IWUSR);
@@ -847,3 +933,125 @@ free_p:
 	free(p);
 	return (r);
 }
+
+#ifdef CHFS_HAVE_CUDA
+#include "chfsd_cuda.h"
+
+/*
+ * GPU read for POSIX backend using cuFile (GDS)
+ * Reads file data directly to GPU memory
+ */
+int
+fs_inode_gpu_read(char *key, size_t key_size, void *ipc_handle,
+	size_t ipc_offset, size_t *size, off_t offset, size_t chunk_size,
+	int cuda_device, int *path_used)
+{
+	char *p;
+	size_t ss, cs;
+	int16_t flags = 0;
+	int fd, r;
+	int odirect_used = 0;
+	ssize_t ret;
+	static const char diag[] = "fs_inode_gpu_read";
+
+	p = key_to_path(key, key_size);
+	if (p == NULL)
+		return (KV_ERR_NO_MEMORY);
+
+	log_debug("%s: %s size %ld offset %ld", diag, p, *size, offset);
+
+	fd = r = fs_open_for_gpu(p, O_RDONLY, 0644, &cs, &flags, NULL, &odirect_used);
+	if (r < 0)
+		goto done;
+	log_debug("%s: chunk_size %ld, O_DIRECT=%d", diag, cs, odirect_used);
+
+	ss = *size;
+	if (ss + offset > chunk_size) {
+		if (offset >= chunk_size)
+			ss = 0;
+		else
+			ss = chunk_size - offset;
+	}
+	if (ss == 0) {
+		*size = 0;
+		r = 0;
+		*path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+	} else {
+		ret = chfsd_gpu_read(fd, ipc_handle, ipc_offset, ss,
+			offset + msize, cuda_device, path_used);
+		if (ret < 0)
+			r = ret;
+		else {
+			*size = ret;
+			r = 0;
+		}
+	}
+	close(fd);
+done:
+	log_debug("%s: ret %d", diag, r);
+	free(p);
+	return (fs_err(r, diag));
+}
+
+/*
+ * GPU write for POSIX backend using cuFile (GDS)
+ * Writes GPU memory directly to file
+ */
+int
+fs_inode_gpu_write(char *key, size_t key_size, void *ipc_handle,
+	size_t ipc_offset, size_t *size, off_t offset, uint32_t emode,
+	size_t chunk_size, int cuda_device, int *path_used)
+{
+	char *p;
+	mode_t mode = MODE_MASK(emode);
+	int16_t flags = FLAGS_FROM_MODE(emode);
+	size_t ss;
+	int fd, r = 0, does_create = 0;
+	int odirect_used = 0;
+	ssize_t ret;
+	static const char diag[] = "fs_inode_gpu_write";
+
+	p = key_to_path(key, key_size);
+	if (p == NULL)
+		return (KV_ERR_NO_MEMORY);
+
+	log_debug("%s: %s size %ld offset %ld flags %o", diag, p, *size,
+		offset, flags);
+	ss = *size;
+	if (ss + offset > chunk_size) {
+		if (offset >= chunk_size) {
+			*size = 0;
+			*path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+			goto err;
+		}
+		ss = chunk_size - offset;
+	}
+	if (!(flags & CHFS_FS_CACHE))
+		flags |= CHFS_FS_DIRTY;
+
+	fd = r = fs_open_for_gpu(p, O_RDWR, mode, &chunk_size, &flags, &does_create, &odirect_used);
+	if (fd >= 0) {
+		log_debug("%s: O_DIRECT=%d", diag, odirect_used);
+		ret = chfsd_gpu_write(fd, ipc_handle, ipc_offset, ss,
+			offset + msize, cuda_device, path_used);
+		if (ret < 0)
+			r = ret;
+		else {
+			*size = ret;
+			r = 0;
+			if (!does_create && !(flags & CHFS_FS_CACHE))
+				fs_inode_dirty(fd, p);
+		}
+		if (!(flags & CHFS_FS_CACHE))
+			fs_inode_flush_enq(key, key_size);
+		close(fd);
+	}
+err:
+	if (r < 0)
+		log_error("%s: %s: %s", diag, p, strerror(-r));
+	else
+		log_debug("%s: %s: ret %d", diag, p, r);
+	free(p);
+	return (fs_err(r, diag));
+}
+#endif /* CHFS_HAVE_CUDA */

@@ -3,10 +3,10 @@ bin_PROGRAMS = chkvdump
 endif
 sbin_PROGRAMS = chfsd
 noinst_HEADERS = ring.h ring_rpc.h fs.h kv.h host.h fs_kv.h fs_hook.h \
-		backend_local.h flush.h lock.h profile.h
+		backend_local.h flush.h lock.h profile.h chfsd_cuda.h
 
 chfsd_SOURCES = chfsd.c ring.c ring_rpc.c fs_server.c host.c fs_hook.c \
-		backend_local.c flush.c
+		backend_local.c flush.c chfsd_cuda.c
 if USE_PMEMKV
 chfsd_SOURCES += fs_server_kv.c lock.c fs_kv.c pmemkv.c profile.c
 chkvdump_SOURCES = chkvdump.c lock.c fs_kv.c fs_hook.c flush.c pmemkv.c profile.c
@@ -25,4 +25,11 @@ if USE_ABT_IO
 AM_CPPFLAGS += @ABT_IO_CFLAGS@
 AM_LDFLAGS += @ABT_IO_RPATH@
 LDADD += @ABT_IO_LIBS@
+endif
+if USE_CUDA
+AM_CPPFLAGS += @CUDA_CFLAGS@
+LDADD += @CUDA_LIBS@
+endif
+if USE_CUFILE
+LDADD += @CUFILE_LIBS@
 endif

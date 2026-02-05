@@ -18,6 +18,25 @@
 
 static char *self;
 
+/* Backend type identifier for capability negotiation */
+static const uint32_t chfs_backend_type = CHFS_BACKEND_TYPE_POSIX;
+
+#ifdef CHFS_HAVE_CUDA
+/* Forward declarations for GPU I/O functions from fs_posix.c */
+extern int fs_inode_gpu_read(char *key, size_t key_size, void *ipc_handle,
+	size_t ipc_offset, size_t *size, off_t offset, size_t chunk_size,
+	int cuda_device, int *path_used);
+extern int fs_inode_gpu_write(char *key, size_t key_size, void *ipc_handle,
+	size_t ipc_offset, size_t *size, off_t offset, uint32_t emode,
+	size_t chunk_size, int cuda_device, int *path_used);
+
+/* POSIX backend GPU operations vtable */
+static const struct fs_gpu_ops posix_gpu_ops = {
+	.gpu_read = fs_inode_gpu_read,
+	.gpu_write = fs_inode_gpu_write,
+};
+#endif
+
 DECLARE_MARGO_RPC_HANDLER(inode_readdir)
 
 void
@@ -35,12 +54,24 @@ fs_server_init_more(margo_instance_id mid, char *db_dir, size_t db_size,
 	fs_client_init_more_internal(read_rdma_rpc, readdir_rpc);
 	fs_inode_init(db_dir, niothreads);
 
+#ifdef CHFS_HAVE_CUDA
+	/* Register POSIX backend GPU operations */
+	fs_gpu_ops_register(&posix_gpu_ops);
+	log_info("fs_server_init_more: POSIX GPU operations registered");
+#endif
+
 	self = ring_get_self();
 }
 
 void
 fs_server_term_more()
 {}
+
+uint32_t
+fs_server_get_backend_type(void)
+{
+	return (chfs_backend_type);
+}
 
 struct fs_readdir_arg {
 	char path[PATH_MAX];

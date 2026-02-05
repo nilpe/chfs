@@ -169,6 +169,57 @@ fs_inode_update_size(char *key, size_t key_size, size_t size)
 	return (r);
 }
 
+/*
+ * Update inode metadata (size and mtime) after a write operation.
+ * This function should be called after kv_update with the lock held.
+ *
+ * Args:
+ *   key, key_size: inode key
+ *   current_size: current inode size (from pget)
+ *   write_size: number of bytes written
+ *   offset: write offset
+ *
+ * Returns: KV_SUCCESS on success, error code otherwise
+ *
+ * Note: This function assumes the caller holds kv_lock.
+ */
+int
+fs_inode_update_metadata(char *key, size_t key_size, size_t current_size,
+	size_t write_size, off_t offset)
+{
+	struct timespec mtime;
+	size_t new_size, s;
+	int r;
+	static const char diag[] = "fs_inode_update_metadata";
+
+	/* Calculate new size (extend if writing past EOF) */
+	new_size = offset + write_size;
+	if (new_size <= current_size)
+		new_size = current_size;  /* No size change */
+
+	/* Update mtime */
+	clock_gettime(CLOCK_REALTIME_COARSE, &mtime);
+	s = sizeof(mtime);
+	r = kv_update(key, key_size, offsetof(struct inode, mtime), &mtime, &s);
+	if (r != KV_SUCCESS) {
+		log_error("%s: mtime update failed: %s: %s", diag, key,
+		    kv_err_string(r));
+		return (r);
+	}
+
+	/* Update size if extended */
+	if (new_size > current_size) {
+		r = fs_inode_update_size(key, key_size, new_size);
+		if (r != KV_SUCCESS) {
+			log_error("%s: size update failed: %s: %s", diag, key,
+			    kv_err_string(r));
+			return (r);
+		}
+	}
+
+	return (KV_SUCCESS);
+}
+
 static int
 fs_inode_dirty(char *key, size_t key_size, uint16_t flags)
 {
@@ -215,9 +266,8 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 		log_error("%s: %s", diag, kv_err_string(r));
 		return (r);
 	}
-	s = offset + *size;
-	if (inode.size < s)
-		r = fs_inode_update_size(key, key_size, s);
+	/* Update inode metadata (size and mtime) */
+	r = fs_inode_update_metadata(key, key_size, inode.size, *size, offset);
 	kv_unlock(key, key_size);
 	if (r != KV_SUCCESS)
 		log_error("%s: %s: %s", diag, key, kv_err_string(r));

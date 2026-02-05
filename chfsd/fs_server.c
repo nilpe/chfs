@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 #include <margo.h>
 #include "config.h"
 #include "path.h"
@@ -19,11 +20,32 @@
 #include "key.h"
 #include "lock.h"
 #include "log.h"
+#include "chfsd_cuda.h"
 
 static struct {
 	margo_instance_id mid;
 	char *self;
 } env;
+
+#ifdef CHFS_HAVE_CUDA
+/*
+ * GPU operations vtable - registered by backend during initialization
+ */
+static const struct fs_gpu_ops *gpu_ops = NULL;
+
+void
+fs_gpu_ops_register(const struct fs_gpu_ops *ops)
+{
+	gpu_ops = ops;
+	log_debug("fs_gpu_ops_register: GPU operations registered");
+}
+
+const struct fs_gpu_ops *
+fs_gpu_ops_get(void)
+{
+	return gpu_ops;
+}
+#endif
 
 DECLARE_MARGO_RPC_HANDLER(inode_create)
 DECLARE_MARGO_RPC_HANDLER(inode_stat)
@@ -38,6 +60,12 @@ DECLARE_MARGO_RPC_HANDLER(inode_truncate)
 DECLARE_MARGO_RPC_HANDLER(inode_remove)
 DECLARE_MARGO_RPC_HANDLER(inode_unlink_chunk_all)
 DECLARE_MARGO_RPC_HANDLER(inode_sync)
+#ifdef CHFS_HAVE_CUDA
+DECLARE_MARGO_RPC_HANDLER(inode_gpu_read)
+DECLARE_MARGO_RPC_HANDLER(inode_gpu_write)
+#endif
+DECLARE_MARGO_RPC_HANDLER(inode_get_caps)
+DECLARE_MARGO_RPC_HANDLER(inode_get_backend_caps)
 
 void
 fs_server_init(margo_instance_id mid, char *db_dir, size_t db_size, int timeout,
@@ -76,6 +104,7 @@ fs_server_init(margo_instance_id mid, char *db_dir, size_t db_size, int timeout,
 		write_rdma_rpc, read_rpc, read_rdma_rpc, copy_rdma_rpc,
 		truncate_rpc, remove_rpc, unlink_all_rpc, sync_rpc);
 	fs_server_init_more(mid, db_dir, db_size, niothreads);
+	fs_server_init_gpu(mid);
 
 	env.self = ring_get_self();
 }
@@ -83,6 +112,7 @@ fs_server_init(margo_instance_id mid, char *db_dir, size_t db_size, int timeout,
 void
 fs_server_term()
 {
+	chfsd_cuda_fini();
 	fs_server_term_more();
 	margo_finalize(env.mid);
 }
@@ -883,3 +913,250 @@ inode_sync(hg_handle_t h)
 		log_error("%s (destroy): %s", diag, HG_Error_to_string(ret));
 }
 DEFINE_MARGO_RPC_HANDLER(inode_sync)
+
+#ifdef CHFS_HAVE_CUDA
+/*
+ * GPU read RPC handler
+ * Reads file data directly to GPU memory using cuFile (GDS) or bounce buffer
+ */
+static void
+inode_gpu_read(hg_handle_t h)
+{
+	hg_return_t ret;
+	fs_gpu_rw_in_t in;
+	fs_gpu_rw_out_t out;
+	char *target;
+	int index;
+	static const char diag[] = "inode_gpu_read RPC";
+
+	fs_server_rpc_begin((void *)inode_gpu_read, diag);
+	memset(&out, 0, sizeof(out));
+	ret = margo_get_input(h, &in);
+	if (ret != HG_SUCCESS) {
+		log_error("%s (get_input): %s", diag, HG_Error_to_string(ret));
+		goto destroy;
+	}
+	index = key_index(in.key.v, in.key.s);
+	log_debug("%s: key=%s index=%d size=%zu offset=%zu", diag,
+		(char *)in.key.v, index, in.size, in.offset);
+
+	out.size = in.size;
+	if (out.size == 0) {
+		out.err = KV_SUCCESS;
+		out.path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+		goto free_input;
+	}
+
+	target = ring_list_lookup(in.key.v, in.key.s);
+	if (target && strcmp(env.self, target) != 0) {
+		/* Forward to correct server */
+		ret = fs_rpc_gpu_read(target, in.key.v, in.key.s, in.offset,
+			&out.size, in.cuda_device, &in.ipc_handle,
+			in.ipc_offset, in.flags, in.chunk_size, &out.path_used,
+			&out.err);
+		if (ret != HG_SUCCESS) {
+			log_error("%s (rpc_gpu_read) %s:%d: %s", diag,
+				(char *)in.key.v, index,
+				HG_Error_to_string(ret));
+			out.err = KV_ERR_SERVER_DOWN;
+		}
+	} else {
+		/* Local GPU read using backend vtable */
+		const struct fs_gpu_ops *ops = fs_gpu_ops_get();
+		if (ops && ops->gpu_read) {
+			out.err = ops->gpu_read(in.key.v, in.key.s,
+				&in.ipc_handle, in.ipc_offset, &out.size,
+				in.offset, in.chunk_size, in.cuda_device,
+				&out.path_used);
+		} else {
+			log_error("%s: GPU operations not supported", diag);
+			out.err = KV_ERR_NOT_SUPPORTED;
+			out.path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+		}
+	}
+	free(target);
+	if (out.err != KV_SUCCESS && out.err != KV_ERR_NO_ENTRY)
+		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
+			kv_err_string(out.err));
+
+free_input:
+	ret = margo_free_input(h, &in);
+	if (ret != HG_SUCCESS)
+		log_error("%s (free_input): %s", diag, HG_Error_to_string(ret));
+
+	ret = margo_respond(h, &out);
+	if (ret != HG_SUCCESS)
+		log_error("%s (respond): %s", diag, HG_Error_to_string(ret));
+destroy:
+	ret = margo_destroy(h);
+	if (ret != HG_SUCCESS)
+		log_error("%s (destroy): %s", diag, HG_Error_to_string(ret));
+
+	if (out.err == KV_ERR_SERVER_DOWN)
+		ring_start_election();
+	fs_server_rpc_end((void *)inode_gpu_read, diag);
+}
+DEFINE_MARGO_RPC_HANDLER(inode_gpu_read)
+
+/*
+ * GPU write RPC handler
+ * Writes GPU memory directly to file using cuFile (GDS) or bounce buffer
+ */
+static void
+inode_gpu_write(hg_handle_t h)
+{
+	hg_return_t ret;
+	fs_gpu_rw_in_t in;
+	fs_gpu_rw_out_t out;
+	char *target;
+	int index;
+	static const char diag[] = "inode_gpu_write RPC";
+
+	fs_server_rpc_begin((void *)inode_gpu_write, diag);
+	memset(&out, 0, sizeof(out));
+	ret = margo_get_input(h, &in);
+	if (ret != HG_SUCCESS) {
+		log_error("%s (get_input): %s", diag, HG_Error_to_string(ret));
+		goto destroy;
+	}
+	index = key_index(in.key.v, in.key.s);
+	log_debug("%s: key=%s index=%d size=%zu offset=%zu", diag,
+		(char *)in.key.v, index, in.size, in.offset);
+
+	out.size = in.size;
+	if (out.size == 0) {
+		out.err = KV_SUCCESS;
+		out.path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+		goto free_input;
+	}
+
+	target = ring_list_lookup(in.key.v, in.key.s);
+	if (target && strcmp(env.self, target) != 0) {
+		/* Forward to correct server */
+		ret = fs_rpc_gpu_write(target, in.key.v, in.key.s, in.offset,
+			&out.size, in.cuda_device, &in.ipc_handle,
+			in.ipc_offset, in.flags, in.chunk_size, &out.path_used,
+			&out.err);
+		if (ret != HG_SUCCESS) {
+			log_error("%s (rpc_gpu_write) %s:%d: %s", diag,
+				(char *)in.key.v, index,
+				HG_Error_to_string(ret));
+			out.err = KV_ERR_SERVER_DOWN;
+		}
+	} else {
+		/* Local GPU write using backend vtable */
+		const struct fs_gpu_ops *ops = fs_gpu_ops_get();
+		if (ops && ops->gpu_write) {
+			out.err = ops->gpu_write(in.key.v, in.key.s,
+				&in.ipc_handle, in.ipc_offset, &out.size,
+				in.offset, in.flags, in.chunk_size,
+				in.cuda_device, &out.path_used);
+		} else {
+			log_error("%s: GPU operations not supported", diag);
+			out.err = KV_ERR_NOT_SUPPORTED;
+			out.path_used = CHFS_GPU_PATH_NOT_SUPPORTED;
+		}
+	}
+	free(target);
+	if (out.err != KV_SUCCESS)
+		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
+			kv_err_string(out.err));
+
+free_input:
+	ret = margo_free_input(h, &in);
+	if (ret != HG_SUCCESS)
+		log_error("%s (free_input): %s", diag, HG_Error_to_string(ret));
+
+	ret = margo_respond(h, &out);
+	if (ret != HG_SUCCESS)
+		log_error("%s (respond): %s", diag, HG_Error_to_string(ret));
+destroy:
+	ret = margo_destroy(h);
+	if (ret != HG_SUCCESS)
+		log_error("%s (destroy): %s", diag, HG_Error_to_string(ret));
+
+	if (out.err == KV_ERR_SERVER_DOWN)
+		ring_start_election();
+	fs_server_rpc_end((void *)inode_gpu_write, diag);
+}
+DEFINE_MARGO_RPC_HANDLER(inode_gpu_write)
+#endif /* CHFS_HAVE_CUDA */
+
+/*
+ * Get server capabilities RPC handler
+ * Returns feature flags indicating GPU support
+ */
+static void
+inode_get_caps(hg_handle_t h)
+{
+	hg_return_t ret;
+	fs_caps_out_t out;
+	static const char diag[] = "inode_get_caps RPC";
+
+	log_debug("%s", diag);
+	memset(&out, 0, sizeof(out));
+	out.err = KV_SUCCESS;
+	out.caps = chfsd_cuda_get_caps();
+
+	ret = margo_respond(h, &out);
+	if (ret != HG_SUCCESS)
+		log_error("%s (respond): %s", diag, HG_Error_to_string(ret));
+
+	ret = margo_destroy(h);
+	if (ret != HG_SUCCESS)
+		log_error("%s (destroy): %s", diag, HG_Error_to_string(ret));
+}
+DEFINE_MARGO_RPC_HANDLER(inode_get_caps)
+
+/*
+ * Get backend capabilities RPC handler
+ * Returns backend type (POSIX/pmemkv) and GPU capabilities
+ */
+static void
+inode_get_backend_caps(hg_handle_t h)
+{
+	hg_return_t ret;
+	fs_backend_caps_out_t out;
+	static const char diag[] = "inode_get_backend_caps RPC";
+
+	log_debug("%s", diag);
+	memset(&out, 0, sizeof(out));
+	out.err = KV_SUCCESS;
+	out.backend_type = fs_server_get_backend_type();
+	out.gpu_caps = chfsd_cuda_get_caps();
+
+	ret = margo_respond(h, &out);
+	if (ret != HG_SUCCESS)
+		log_error("%s (respond): %s", diag, HG_Error_to_string(ret));
+
+	ret = margo_destroy(h);
+	if (ret != HG_SUCCESS)
+		log_error("%s (destroy): %s", diag, HG_Error_to_string(ret));
+}
+DEFINE_MARGO_RPC_HANDLER(inode_get_backend_caps)
+
+/*
+ * Initialize GPU-related RPCs
+ */
+void
+fs_server_init_gpu(margo_instance_id mid)
+{
+	hg_id_t gpu_read_rpc = 0, gpu_write_rpc = 0, caps_rpc, backend_caps_rpc;
+
+	/* Initialize CUDA/cuFile subsystem */
+	chfsd_cuda_init();
+
+#ifdef CHFS_HAVE_CUDA
+	gpu_read_rpc = MARGO_REGISTER(mid, "inode_gpu_read",
+		fs_gpu_rw_in_t, fs_gpu_rw_out_t, inode_gpu_read);
+	gpu_write_rpc = MARGO_REGISTER(mid, "inode_gpu_write",
+		fs_gpu_rw_in_t, fs_gpu_rw_out_t, inode_gpu_write);
+#endif
+	caps_rpc = MARGO_REGISTER(mid, "inode_get_caps",
+		void, fs_caps_out_t, inode_get_caps);
+	backend_caps_rpc = MARGO_REGISTER(mid, "inode_get_backend_caps",
+		void, fs_backend_caps_out_t, inode_get_backend_caps);
+
+	fs_client_init_gpu_internal(gpu_read_rpc, gpu_write_rpc, caps_rpc,
+	    backend_caps_rpc);
+}
