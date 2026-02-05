@@ -49,6 +49,19 @@ For details, see <https://mochi.readthedocs.io/>
 
 If you use the pmemkv backend, install [pmemkv](https://github.com/pmem/pmemkv) and specify `--with-pmemkv` in configure.
 
+### Building with GPU support
+
+For GPU Direct Storage (GDS) support, configure with CUDA and optionally cuFile:
+
+```console
+% ./configure [--prefix=PREFIX] --with-cuda [--with-cufile]
+```
+
+- `--with-cuda` - Enable CUDA support for GPU memory handling
+- `--with-cufile` - Enable NVIDIA GPUDirect Storage via cuFile (requires `--with-cuda`)
+
+When built with CUDA support, the library provides GPU-aware I/O functions that can transfer data directly between GPU memory and CHFS storage.
+
 ## Quick installation steps by Spack
 
 ### Install development kits and required tools
@@ -165,6 +178,59 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 - CHFS_NODE_LIST_CACHE_TIMEOUT - node list cache timeout in seconds
 - CHFS_LOG_PRIORITY - maximum log priority to report
 
+### GPU I/O environment variables
+
+When CHFS is built with `--with-cuda`, the following environment variables control GPU I/O behavior:
+
+- CHFS_GPU_IO - set 1 to enable GPU I/O paths (default: 0)
+- CHFS_GPU_IO_POLICY - I/O path selection policy (default: auto)
+  - `auto` - automatically select best available path
+  - `gds` - prefer GPUDirect Storage (local cuFile)
+  - `rdma` - prefer GPU RDMA for remote access
+  - `bounce` - always use bounce buffers (safest, works everywhere)
+- CHFS_GPU_REQUIRE_ODIRECT - set 1 to require O_DIRECT for GDS (default: 0)
+  - **Recommended for optimal GDS performance** - see "Optimizing GPU Direct Storage" below
+- CHFS_GPU_ALIGN - alignment requirement in bytes for GPU I/O (default: 4096)
+- CHFS_GPU_STATS - set 1 to enable GPU I/O statistics collection (default: 0)
+- CHFS_GPU_LOG_LEVEL - debug log level 0-5 (default: 0)
+
+#### Optimizing GPU Direct Storage (GDS) Performance
+
+NVIDIA cuFile/GDS achieves optimal performance when using O_DIRECT mode to bypass the kernel page cache. Without O_DIRECT, the bounce buffer fallback path pollutes the page cache with data that will only be used once, potentially evicting more useful cached data.
+
+**Recommended configuration for GDS:**
+
+```bash
+# Enable O_DIRECT for GPU I/O operations
+export CHFS_GPU_REQUIRE_ODIRECT=1
+```
+
+**Important notes:**
+
+1. **Filesystem support**: O_DIRECT requires filesystem support. Most modern filesystems (ext4, XFS, NVMe) support it, but some network filesystems may not.
+
+2. **Alignment requirements**: O_DIRECT requires properly aligned I/O (typically 512 bytes for block devices, 4096 bytes for some filesystems). CHFS handles alignment automatically, but performance is best when chunk sizes are multiples of 4096 bytes.
+
+3. **Automatic fallback**: If O_DIRECT fails (e.g., filesystem doesn't support it), CHFS will automatically fall back to buffered I/O with a warning message.
+
+4. **Page cache mitigation**: Even without O_DIRECT, CHFS attempts to reduce page cache pollution by calling `posix_fadvise(POSIX_FADV_DONTNEED)` after bounce buffer operations.
+
+**Performance impact:**
+
+- With O_DIRECT: Maximum GDS performance, no page cache pollution
+- Without O_DIRECT: Reduced performance due to extra kernel copy, potential cache pollution
+
+#### Expected behavior per backend
+
+| Policy | Local POSIX + cuFile | Local pmemkv | Remote |
+|--------|---------------------|--------------|--------|
+| auto   | GDS direct I/O | pmem memcpy | RDMA or bounce |
+| gds    | GDS direct I/O | fallback to bounce | fallback to bounce |
+| rdma   | pmem memcpy | pmem memcpy | GPU RDMA |
+| bounce | bounce buffer | bounce buffer | bounce buffer |
+
+The bounce buffer path works universally but involves an extra memory copy through pinned host memory.
+
 When you use pmemkv, devdax is desirable.  When you use fsdax, the following environment variable is recommended to touch every page of the persistent memory pool, while the start up time of chfsd becomes slow.
 
 - PMEMOBJ_CONF="prefault.at_open=1;prefault.at_create=1"
@@ -275,6 +341,66 @@ int chfs_symlink(const char *target, const char *path);
 int chfs_readlink(const char *path, char *buf, size_t size);
 void chfs_sync();
 int chfs_stagein(const char *path);
+```
+
+### GPU I/O API
+
+When built with `--with-cuda`, the following GPU-aware APIs are available (declared in `chfs_gpu.h`):
+
+```c
+/* Memory type for GPU buffers */
+typedef enum {
+    CHFS_MEM_HOST = 0,         /* Host memory */
+    CHFS_MEM_CUDA_DEVICE = 1,  /* CUDA device memory */
+    CHFS_MEM_CUDA_MANAGED = 2  /* CUDA managed memory */
+} chfs_mem_type_t;
+
+/* I/O policy selection */
+typedef enum {
+    CHFS_GPU_IO_POLICY_AUTO = 0,   /* Auto-select best path */
+    CHFS_GPU_IO_POLICY_GDS = 1,    /* Prefer GPUDirect Storage */
+    CHFS_GPU_IO_POLICY_RDMA = 2,   /* Prefer GPU RDMA */
+    CHFS_GPU_IO_POLICY_BOUNCE = 3  /* Always use bounce buffers */
+} chfs_gpu_io_policy_t;
+
+/* Buffer descriptor */
+typedef struct {
+    void *ptr;
+    chfs_mem_type_t mem_type;
+} chfs_buf_t;
+
+/* I/O options */
+typedef struct {
+    chfs_gpu_io_policy_t policy;
+    int allow_fallback;
+    int require_odirect;
+    size_t align;
+    int enable_stats;
+    int cuda_device;
+    void *stream;  /* CUDA stream for async operations */
+} chfs_gpu_io_opts_t;
+
+/* Initialize GPU I/O subsystem (reads environment variables) */
+void chfs_gpu_init(void);
+
+/* Query GPU capabilities */
+int chfs_gpu_get_caps(chfs_gpu_caps_t *caps);
+
+/* GPU-aware read/write with buffer descriptor */
+ssize_t chfs_pread_buf(int fd, chfs_buf_t dst, size_t size, off_t offset,
+    const chfs_gpu_io_opts_t *opts);
+ssize_t chfs_pwrite_buf(int fd, chfs_buf_t src, size_t size, off_t offset,
+    const chfs_gpu_io_opts_t *opts);
+
+/* GPU-aware read/write (assumes CUDA device memory) */
+ssize_t chfs_pread_gpu(int fd, void *dptr, size_t size, off_t offset,
+    const chfs_gpu_io_opts_t *opts);
+ssize_t chfs_pwrite_gpu(int fd, const void *dptr, size_t size, off_t offset,
+    const chfs_gpu_io_opts_t *opts);
+
+/* Statistics */
+int chfs_gpu_get_stats(chfs_gpu_stats_t *stats);
+void chfs_gpu_reset_stats(void);
 ```
 
 ## References
