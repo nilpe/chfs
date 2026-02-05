@@ -75,6 +75,79 @@ MERCURY_GEN_PROC(fs_file_info_t, ((hg_string_t)(name))((fs_stat_t)(sb)))
 
 MERCURY_GEN_PROC(fs_unlink_all_t, ((hg_string_t)(path))((uint32_t)(index)))
 
+/* GPU RPC types - CUDA IPC memory handle is 64 bytes */
+#define CHFS_CUDA_IPC_HANDLE_SIZE 64
+
+typedef struct {
+	uint8_t reserved[CHFS_CUDA_IPC_HANDLE_SIZE];
+} fs_cuda_ipc_handle_t;
+
+MERCURY_GEN_STRUCT_PROC(fs_cuda_ipc_handle_t,
+	((uint8_t)(reserved[CHFS_CUDA_IPC_HANDLE_SIZE])))
+
+/* GPU read/write RPC input */
+MERCURY_GEN_PROC(fs_gpu_rw_in_t,
+	((kv_byte_t)(key))\
+	((hg_size_t)(offset))\
+	((hg_size_t)(size))\
+	((int32_t)(cuda_device))\
+	((fs_cuda_ipc_handle_t)(ipc_handle))\
+	((hg_size_t)(ipc_offset))\
+	((uint32_t)(flags))\
+	((hg_size_t)(chunk_size)))
+
+/* GPU read RPC input for pmemkv backend (local IPC path) */
+MERCURY_GEN_PROC(fs_gpu_read_in_t,
+	((kv_byte_t)(key))\
+	((kv_byte_t)(ipc_handle))\
+	((hg_size_t)(gpu_offset))\
+	((hg_size_t)(offset))\
+	((hg_size_t)(value_size))\
+	((int32_t)(cuda_device))\
+	((hg_size_t)(chunk_size)))
+
+/* GPU write RPC input for pmemkv backend (local IPC path) */
+MERCURY_GEN_PROC(fs_gpu_write_in_t,
+	((kv_byte_t)(key))\
+	((kv_byte_t)(ipc_handle))\
+	((hg_size_t)(gpu_offset))\
+	((hg_size_t)(offset))\
+	((hg_size_t)(value_size))\
+	((int32_t)(cuda_device))\
+	((uint32_t)(mode))\
+	((hg_size_t)(chunk_size)))
+
+/* GPU read/write RPC output */
+#define CHFS_GPU_PATH_LOCAL_GDS     0
+#define CHFS_GPU_PATH_BOUNCE        1
+#define CHFS_GPU_PATH_NOT_SUPPORTED 2
+#define CHFS_GPU_PATH_LOCAL_PMEM    3
+
+MERCURY_GEN_PROC(fs_gpu_rw_out_t,
+	((int32_t)(err))\
+	((hg_size_t)(size))\
+	((int32_t)(path_used)))
+
+/* Feature capability flags */
+#define CHFS_CAP_GPU_READ   (1 << 0)
+#define CHFS_CAP_GPU_WRITE  (1 << 1)
+#define CHFS_CAP_CUFILE     (1 << 2)
+#define CHFS_CAP_GPU_IPC    (1 << 3)
+
+MERCURY_GEN_PROC(fs_caps_out_t,
+	((int32_t)(err))\
+	((uint32_t)(caps)))
+
+/* Backend type flags for inode_get_backend_type RPC */
+#define CHFS_BACKEND_TYPE_POSIX  0
+#define CHFS_BACKEND_TYPE_PMEMKV 1
+
+/* Server backend capabilities output */
+MERCURY_GEN_PROC(fs_backend_caps_out_t,
+	((int32_t)(err))\
+	((uint32_t)(backend_type))\
+	((uint32_t)(gpu_caps)))
+
 typedef struct {
 	int32_t err, n;
 	fs_file_info_t *fi;

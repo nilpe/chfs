@@ -340,12 +340,16 @@ unlock:
 	ABT_mutex_unlock(ring_list_mutex);
 }
 
-static char *
-ring_list_get_local_server()
+char *
+ring_list_get_local_server(void)
 {
-	if (ring_list_local_server == NULL)
-		return (NULL);
-	return (strdup(ring_list_local_server));
+	char *ret = NULL;
+
+	ABT_mutex_lock(ring_list_mutex);
+	if (ring_list_local_server != NULL)
+		ret = strdup(ring_list_local_server);
+	ABT_mutex_unlock(ring_list_mutex);
+	return (ret);
 }
 
 void

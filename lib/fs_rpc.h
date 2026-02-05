@@ -149,3 +149,98 @@ void fs_server_term(void);
 void fs_server_term_more(void);
 
 void inode_copy_all(void);
+
+/* GPU RPC declarations */
+#ifdef CHFS_HAVE_CUDA
+
+hg_return_t
+fs_rpc_gpu_read(const char *server, void *key, size_t key_size,
+	size_t offset, size_t *size, int cuda_device,
+	void *ipc_handle, size_t ipc_offset, uint32_t flags,
+	size_t chunk_size, int *path_used, int *errp);
+
+hg_return_t
+fs_rpc_gpu_write(const char *server, void *key, size_t key_size,
+	size_t offset, size_t *size, int cuda_device,
+	void *ipc_handle, size_t ipc_offset, uint32_t flags,
+	size_t chunk_size, int *path_used, int *errp);
+
+hg_return_t
+fs_async_rpc_gpu_read(const char *server, void *key, size_t key_size,
+	size_t offset, size_t size, int cuda_device,
+	void *ipc_handle, size_t ipc_offset, uint32_t flags,
+	size_t chunk_size, fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_gpu_read_wait(size_t *size, int *path_used, int *errp,
+	fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_gpu_write(const char *server, void *key, size_t key_size,
+	size_t offset, size_t size, int cuda_device,
+	void *ipc_handle, size_t ipc_offset, uint32_t flags,
+	size_t chunk_size, fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_gpu_write_wait(size_t *size, int *path_used, int *errp,
+	fs_request_t *rp);
+
+#endif /* CHFS_HAVE_CUDA */
+
+/* Feature negotiation */
+hg_return_t
+fs_rpc_get_caps(const char *server, uint32_t *caps, int *errp);
+
+hg_return_t
+fs_rpc_get_backend_caps(const char *server, uint32_t *backend_type,
+	uint32_t *gpu_caps, int *errp);
+
+void fs_client_init_gpu_internal(hg_id_t gpu_read_rpc, hg_id_t gpu_write_rpc,
+	hg_id_t caps_rpc, hg_id_t backend_caps_rpc);
+void fs_server_init_gpu(margo_instance_id mid);
+
+/*
+ * GPU-direct RDMA support via Mercury/Margo bulk API.
+ *
+ * Mercury v2.2.0+ supports GPU memory registration through HG_Bulk_create_attr()
+ * with memory type attributes (HG_MEM_TYPE_CUDA, HG_MEM_TYPE_ROCM, HG_MEM_TYPE_ZE).
+ * Margo exposes this via margo_bulk_create_attr().
+ *
+ * Requirements for GPU-direct RDMA:
+ * - Mercury built with GPU support (HG_USE_CUDA=ON, etc.)
+ * - OFI provider: verbs or cxi (Slingshot)
+ * - Or UCX plugin (transparent GPU support)
+ *
+ * Limitations:
+ * - Standard margo_bulk_create() does NOT support GPU device pointers
+ * - RPC requests/responses are always between CPUs (only bulk data can use GPU memory)
+ * - Eager bulk transfers are disabled for device memory (no extra device->CPU copy)
+ *
+ * If GPU RDMA is not available at runtime (Mercury not built with GPU support,
+ * or incompatible network provider), the code falls back to bounce buffer path.
+ */
+#ifdef CHFS_HAVE_GPU_RDMA
+hg_return_t
+fs_async_rpc_inode_write_rdma_gpu(const char *server, void *key, size_t key_size,
+	char *client, void *gpu_buf, hg_size_t size, size_t offset,
+	mode_t mode, size_t chunk_size, fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_inode_write_rdma_gpu_wait(hg_size_t *size, int *errp,
+	fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_inode_read_rdma_gpu(const char *server, void *key, size_t key_size,
+	char *client, void *gpu_buf, hg_size_t size, size_t offset,
+	size_t chunk_size, fs_request_t *rp);
+
+hg_return_t
+fs_async_rpc_inode_read_rdma_gpu_wait(hg_size_t *size, int *errp,
+	fs_request_t *rp);
+
+/*
+ * Check if GPU-direct RDMA is available at runtime.
+ * Returns 1 if available, 0 otherwise.
+ */
+int fs_rpc_gpu_rdma_available(void);
+#endif /* CHFS_HAVE_GPU_RDMA */

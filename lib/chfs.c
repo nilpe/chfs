@@ -552,6 +552,53 @@ get_fd_table(int fd)
 	return (&fd_table[fd]);
 }
 
+int
+chfs_fd_info(int fd, char **path_out, int *chunk_size_out,
+	mode_t *mode_out, int *cache_flags_out)
+{
+	struct fd_table *tab = get_fd_table(fd);
+	char *path_copy = NULL;
+
+	if (tab == NULL || tab->path == NULL) {
+		errno = EBADF;
+		return (-1);
+	}
+
+	ABT_mutex_lock(tab->mutex);
+	if (tab->path == NULL) {
+		ABT_mutex_unlock(tab->mutex);
+		errno = EBADF;
+		return (-1);
+	}
+
+	if (path_out != NULL) {
+		path_copy = strdup(tab->path);
+		if (path_copy == NULL) {
+			ABT_mutex_unlock(tab->mutex);
+			errno = ENOMEM;
+			return (-1);
+		}
+		*path_out = path_copy;
+	}
+	if (chunk_size_out != NULL)
+		*chunk_size_out = tab->chunk_size;
+	if (mode_out != NULL)
+		*mode_out = tab->mode;
+	if (cache_flags_out != NULL)
+		*cache_flags_out = tab->cache_flags;
+
+	ABT_mutex_unlock(tab->mutex);
+	return (0);
+}
+
+const char *
+chfs_client_addr(void)
+{
+	if (!initialized || chfs_client[0] == '\0')
+		return (NULL);
+	return (chfs_client);
+}
+
 static off_t
 fd_pos_set(int fd, off_t pos)
 {
