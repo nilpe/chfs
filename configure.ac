@@ -126,6 +126,93 @@ if test x$with_abt_io != xno; then
   AC_SUBST(ABT_IO_RPATH)
 fi
 
+AC_MSG_CHECKING([cuda])
+AC_ARG_WITH([cuda],
+  [AS_HELP_STRING([--with-cuda],
+    [use CUDA @<:@default=no@:>@])],
+  [], [with_cuda=no])
+AC_MSG_RESULT([$with_cuda])
+AM_CONDITIONAL([USE_CUDA], [test x$with_cuda != xno])
+if test x$with_cuda != xno; then
+  AC_DEFINE([CHFS_HAVE_CUDA], [1], [Use CUDA])
+  if test x$with_cuda != xyes; then
+    CUDA_HOME=$with_cuda
+  elif test -n "$CUDA_HOME"; then
+    :
+  elif test -d /usr/local/cuda; then
+    CUDA_HOME=/usr/local/cuda
+  fi
+  if test -n "$CUDA_HOME"; then
+    CUDA_CFLAGS="-I$CUDA_HOME/include"
+    CUDA_LIBS="-L$CUDA_HOME/lib64 -lcudart -lcuda"
+  else
+    CUDA_CFLAGS=""
+    CUDA_LIBS="-lcudart -lcuda"
+  fi
+  AC_SUBST(CUDA_CFLAGS)
+  AC_SUBST(CUDA_LIBS)
+fi
+
+AC_MSG_CHECKING([cufile])
+AC_ARG_WITH([cufile],
+  [AS_HELP_STRING([--with-cufile],
+    [use cuFile (GDS) @<:@default=no@:>@])],
+  [], [with_cufile=no])
+AC_MSG_RESULT([$with_cufile])
+if test x$with_cufile != xno; then
+  if test x$with_cuda = xno; then
+    AC_MSG_ERROR([--with-cufile requires --with-cuda])
+  fi
+fi
+AM_CONDITIONAL([USE_CUFILE], [test x$with_cufile != xno])
+if test x$with_cufile != xno; then
+  AC_DEFINE([CHFS_HAVE_CUFILE], [1], [Use cuFile])
+  if test x$with_cufile != xyes; then
+    CUFILE_HOME=$with_cufile
+  elif test -n "$CUFILE_HOME"; then
+    :
+  elif test -d /usr/local/cuda/targets/x86_64-linux/lib; then
+    CUFILE_HOME=/usr/local/cuda
+  fi
+  if test -n "$CUFILE_HOME"; then
+    CUFILE_LIBS="-L$CUFILE_HOME/targets/x86_64-linux/lib -lcufile"
+  else
+    CUFILE_LIBS="-lcufile"
+  fi
+  AC_SUBST(CUFILE_LIBS)
+fi
+
+AC_MSG_CHECKING([gpu-rdma])
+AC_ARG_WITH([gpu-rdma],
+  [AS_HELP_STRING([--with-gpu-rdma],
+    [enable GPU-direct RDMA via Mercury/Margo bulk API @<:@default=no@:>@])],
+  [], [with_gpu_rdma=no])
+AC_MSG_RESULT([$with_gpu_rdma])
+if test x$with_gpu_rdma != xno; then
+  if test x$with_cuda = xno; then
+    AC_MSG_ERROR([--with-gpu-rdma requires --with-cuda])
+  fi
+fi
+AM_CONDITIONAL([USE_GPU_RDMA], [test x$with_gpu_rdma != xno])
+if test x$with_gpu_rdma != xno; then
+  AC_DEFINE([CHFS_HAVE_GPU_RDMA], [1], [Use GPU-direct RDMA])
+  # Check for margo_bulk_create_attr (Margo 0.15+ with Mercury GPU support)
+  # This function enables GPU memory registration for bulk RDMA transfers
+  save_CFLAGS="$CFLAGS"
+  save_LIBS="$LIBS"
+  CFLAGS="$CFLAGS $MARGO_CFLAGS"
+  LIBS="$LIBS $MARGO_LIBS"
+  AC_CHECK_FUNCS([margo_bulk_create_attr], [
+    AC_DEFINE([MARGO_HAS_BULK_CREATE_ATTR], [1],
+      [Define if margo_bulk_create_attr is available for GPU memory registration])
+  ], [
+    AC_MSG_WARN([margo_bulk_create_attr not found - GPU RDMA will fall back to bounce buffers])
+    AC_MSG_WARN([For GPU RDMA support, ensure Mercury is built with HG_USE_CUDA=ON and Margo 0.15+])
+  ])
+  CFLAGS="$save_CFLAGS"
+  LIBS="$save_LIBS"
+fi
+
 # Checks for header files.
 AC_CHECK_HEADERS([arpa/inet.h fcntl.h netdb.h netinet/in.h stddef.h stdlib.h string.h syslog.h unistd.h])
 
